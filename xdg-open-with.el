@@ -63,7 +63,8 @@ Each element of SPECS is a plist supporting these keys:
 - `unified': show favorites, the system default, and XDG applications in
   a single grouped menu.
 - `two-step': show favorites, the system default, and a \"Choose
-  application...\" entry that opens a second prompt with XDG apps."
+  application...\" entry that opens a second prompt with XDG apps.
+  A remembered XDG app is also available in the first prompt."
   :type '(choice (const :tag "Single grouped menu" unified)
                  (const :tag "Two-step menu" two-step)))
 
@@ -122,18 +123,20 @@ can be added to `savehist-additional-variables' for persistence."
   :type 'boolean)
 
 (defvar xdg-open-with-history nil
-  "Alist of (MIME . LABEL) recording the last chosen app per MIME type.
+  "Alist of (MIME . KEY) recording the last chosen app per MIME type.
+Keys identify the candidate kind and desktop ID or favorite.
+Older string labels are accepted when they match a single candidate.
 Add this variable to `savehist-additional-variables' to persist choices
 across Emacs sessions.")
 
 (defvar xdg-open-with--subclasses-cache nil
-  "Cached hash table mapping MIME types to parent MIME types from XDG.")
+  "Cached pair of source file signatures and MIME parent table.")
 
 (defvar xdg-open-with--globs-cache nil
-  "Cached hash table mapping lowercase `*.ext' suffixes to (WEIGHT . MIMES).")
+  "Cached pair of source file signatures and MIME suffix table.")
 
 (defvar xdg-open-with--desktop-cache (make-hash-table :test #'equal)
-  "Cache mapping `.desktop' file paths to (MTIME . ENTRY-PLIST).")
+  "Cache mapping `.desktop' file paths to (SIGNATURE . ENTRY-PLIST).")
 
 (defconst xdg-open-with--uri-allowed-chars
   (let ((table (copy-sequence url-path-allowed-chars)))
@@ -151,59 +154,83 @@ across Emacs sessions.")
         (let ((out (string-trim (buffer-string))))
           (unless (string-empty-p out) out))))))
 
-(defun xdg-open-with--load-globs ()
-  "Load and cache XDG `mime/globs2' suffix rules into a hash table.
-Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
-  (or xdg-open-with--globs-cache
-      (let ((table (make-hash-table :test #'equal)))
-        (dolist (dir (cons (xdg-data-home) (xdg-data-dirs)))
-          (let ((file (expand-file-name "mime/globs2" dir)))
-            (when (file-readable-p file)
-              (with-temp-buffer
-                (insert-file-contents file)
-                (goto-char (point-min))
-                (while (not (eobp))
-                  (unless (eq (char-after) ?#)
-                    (let* ((line (buffer-substring-no-properties
-                                  (line-beginning-position)
-                                  (line-end-position)))
-                           (parts (split-string line ":")))
-                      (when (>= (length parts) 3)
-                        (let ((weight (string-to-number (nth 0 parts)))
-                              (mime (nth 1 parts))
-                              (pattern (nth 2 parts)))
-                          ;; Index simple *.ext and compound *.a.b globs.
-                          (when (and (> weight 0)
-                                     (string-prefix-p "*." pattern)
-                                     (not (string-match-p "[*?\\[]" pattern 2)))
-                            (let* ((suffix (downcase (substring pattern 2)))
-                                   (cur (gethash suffix table)))
-                              (cond
-                               ((or (null cur) (> weight (car cur)))
-                                (puthash suffix (cons weight (list mime)) table))
-                               ((= weight (car cur))
-                                (unless (member mime (cdr cur))
-                                  (setcdr cur (cons mime (cdr cur))))))))))))
-                  (forward-line 1))))))
-        (setq xdg-open-with--globs-cache table))))
+;;;###autoload
+(defun xdg-open-with-clear-cache ()
+  "Clear desktop entries, MIME detection rules and Emacs XDG associations.
+Leave remembered choices alone."
+  (interactive)
+  (clrhash xdg-open-with--desktop-cache)
+  (setq xdg-open-with--globs-cache nil
+        xdg-open-with--subclasses-cache nil
+        xdg-mime-table nil))
 
-(defun xdg-open-with--glob-mime (path)
-  "Return unambiguous MIME type for PATH from XDG `mime/globs2', or nil."
-  (let* ((name (downcase (file-name-nondirectory path)))
-         (table (xdg-open-with--load-globs))
-         (dot1 (string-match "\\." name)))
-    (when (and dot1 (> dot1 0))
-      ;; Try compound suffix (e.g. "tar.gz") before final extension ("gz").
-      (let* ((tail (substring name (1+ dot1)))
-             (last-ext (file-name-extension name))
-             (candidates (if (and last-ext (not (string= tail last-ext)))
-                             (list tail last-ext)
-                           (list tail))))
-        (cl-loop for ext in candidates
-                 for entry = (gethash ext table)
-                 when entry
-                 return (when (= (length (cdr entry)) 1)
-                          (cadr entry)))))))
+(defun xdg-open-with--file-signature (file)
+  "Return a change signature for readable FILE, or nil.
+Include the inode because package managers can preserve timestamps."
+  (when-let* ((attrs (file-attributes file))
+              ((file-readable-p file)))
+    (list (file-attribute-modification-time attrs)
+          (file-attribute-size attrs)
+          (file-attribute-inode-number attrs))))
+
+(defun xdg-open-with--mime-sources (name)
+  "Return readable XDG files named NAME with their change signatures."
+  (cl-loop for dir in (cons (xdg-data-home) (xdg-data-dirs))
+           for file = (expand-file-name name dir)
+           for signature = (xdg-open-with--file-signature file)
+           when signature collect (cons file signature)))
+
+(defun xdg-open-with--index-globs (table)
+  "Index simple and compound suffixes from the current globs2 buffer in TABLE."
+  (goto-char (point-min))
+  (while (re-search-forward
+          "^\\([0-9]+\\):\\([^:\n]+\\):\\*\\.\\([^:\n]+\\)\\(?::\\([^\n]*\\)\\)?$"
+          nil t)
+    (let ((weight (string-to-number (match-string 1)))
+          (mime (match-string 2))
+          (suffix (match-string 3))
+          (flags (match-string 4)))
+      (unless (string-match-p "[*?\\[]" suffix)
+        (let* ((key (if (and flags (member "cs" (split-string flags ",")))
+                        (cons 'cs suffix)
+                      (downcase suffix)))
+               (old (gethash key table)))
+          ;; Store (WEIGHT . MIME), with nil MIME for a tie requiring sniffing.
+          (cond
+           ((or (null old) (> weight (car old)))
+            (puthash key (cons weight mime) table))
+           ((and (= weight (car old)) (not (equal mime (cdr old))))
+            (setcdr old nil))))))))
+
+(defun xdg-open-with--load-globs ()
+  "Return the suffix table, reloading changed XDG globs2 files."
+  (let ((sources (xdg-open-with--mime-sources "mime/globs2")))
+    (unless (and (consp xdg-open-with--globs-cache)
+                 (equal sources (car xdg-open-with--globs-cache)))
+      (let ((table (make-hash-table :test #'equal)))
+        (dolist (source sources)
+          (with-temp-buffer
+            (insert-file-contents (car source))
+            (xdg-open-with--index-globs table)))
+        (setq xdg-open-with--globs-cache (cons sources table))))
+    (cdr xdg-open-with--globs-cache)))
+
+(defun xdg-open-with--glob-mime (path &optional table)
+  "Return the unambiguous MIME type for PATH using a globs2 TABLE, or nil."
+  (let ((name (file-name-nondirectory path))
+        (start 1)
+        best dot)
+    ;; Visit longest suffixes first.  For equal weights, prefer the longest
+    ;; suffix, then an exact case-sensitive match over a folded one.
+    (while (setq dot (string-search "." name start))
+      (setq start (1+ dot))
+      (unless table (setq table (xdg-open-with--load-globs)))
+      (let ((suffix (substring name start)))
+        (dolist (entry (list (gethash (cons 'cs suffix) table)
+                             (gethash (downcase suffix) table)))
+          (when (and entry (or (null best) (> (car entry) (car best))))
+            (setq best entry)))))
+    (cdr best)))
 
 (defun xdg-open-with--gio-mime (path)
   "Return MIME type for PATH using `gio info', or nil."
@@ -213,7 +240,7 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
       (match-string 1 out))))
 
 (defun xdg-open-with--file-mime-batch (paths)
-  "Return alist of (PATH . MIME) for PATHS using one `file' invocation."
+  "Return MIME types in PATHS order using one `file' invocation, or nil."
   (when (and paths (executable-find "file"))
     (with-temp-buffer
       (when (eql 0 (apply #'call-process "file" nil (current-buffer) nil
@@ -221,7 +248,7 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
         (let ((lines (split-string (string-trim-right (buffer-string) "\n")
                                    "\n" nil)))
           (when (= (length lines) (length paths))
-            (cl-mapcar (lambda (p m) (cons p (string-trim m))) paths lines)))))))
+            (mapcar #'string-trim lines)))))))
 
 (defun xdg-open-with--sniff-mime (path)
   "Determine MIME type for PATH by inspecting file contents or extension."
@@ -255,73 +282,60 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
 (defun xdg-open-with-group-files (files)
   "Group FILES into an alist of (MIME . FILE-LIST), preserving order."
   (let ((resolved (make-hash-table :test #'equal))
-        unresolved)
-    ;; Fast pass: directories, globs2, or explicit detectors.
-    (if (eq xdg-open-with-mime-detector 'auto)
-        (progn
-          (dolist (file files)
-            (let ((path (expand-file-name file)))
-              (cond
-               ((file-directory-p path)
-                (puthash file "inode/directory" resolved))
-               ((when-let* ((m (xdg-open-with--glob-mime path)))
-                  (puthash file m resolved)
-                  t))
-               (t (push (cons file path) unresolved)))))
-          ;; Batch-sniff all remaining unresolved files in a single `file' call.
-          (when unresolved
-            (setq unresolved (nreverse unresolved))
-            (let ((batch (xdg-open-with--file-mime-batch
-                          (mapcar #'cdr unresolved))))
-              (dolist (pair unresolved)
-                (let* ((file (car pair))
-                       (path (cdr pair))
-                       (mime (or (cdr (assoc path batch))
-                                 (xdg-open-with--sniff-mime path))))
-                  (puthash file mime resolved))))))
-      (dolist (file files)
-        (puthash file (xdg-open-with-mime-type file) resolved)))
-    (let (groups)
-      (dolist (file files)
-        (let* ((mime (gethash file resolved))
-               (cell (assoc mime groups)))
-          (if cell
-              (setcdr cell (cons file (cdr cell)))
-            (push (list mime file) groups))))
-      (mapcar (lambda (cell)
-                (cons (car cell) (nreverse (cdr cell))))
-              (nreverse groups)))))
+        (by-mime (make-hash-table :test #'equal))
+        globs unresolved groups)
+    (dolist (file files)
+      (let* ((path (expand-file-name file))
+             (mime (cond
+                    ((not (eq xdg-open-with-mime-detector 'auto))
+                     (xdg-open-with-mime-type path))
+                    ((file-directory-p path) "inode/directory")
+                    (t
+                     (unless globs (setq globs (xdg-open-with--load-globs)))
+                     (xdg-open-with--glob-mime path globs)))))
+        (if mime
+            (puthash file mime resolved)
+          (push (cons file path) unresolved))))
+    (when unresolved
+      (setq unresolved (nreverse unresolved))
+      ;; Use the positional correspondence guaranteed by the batch reader.
+      (let ((batch (xdg-open-with--file-mime-batch (mapcar #'cdr unresolved))))
+        (dolist (pair unresolved)
+          (puthash (car pair) (or (pop batch) (xdg-open-with--sniff-mime (cdr pair)))
+                   resolved))))
+    (dolist (file files)
+      (let* ((mime (gethash file resolved))
+             (cell (gethash mime by-mime)))
+        (unless cell
+          (setq cell (list mime))
+          (puthash mime cell by-mime)
+          (push cell groups))
+        (push file (cdr cell))))
+    (dolist (cell groups)
+      (setcdr cell (nreverse (cdr cell))))
+    (nreverse groups)))
 
 ;;; Desktop entry discovery and Exec expansion
 
 (defun xdg-open-with--load-subclasses ()
-  "Load and cache XDG `mime/subclasses' parent mappings."
-  (or xdg-open-with--subclasses-cache
+  "Return the MIME parent table, reloading changed XDG subclasses files."
+  (let ((sources (xdg-open-with--mime-sources "mime/subclasses")))
+    (unless (and (consp xdg-open-with--subclasses-cache)
+                 (equal sources (car xdg-open-with--subclasses-cache)))
       (let ((table (make-hash-table :test #'equal)))
-        (dolist (dir (cons (xdg-data-home) (xdg-data-dirs)))
-          (let ((file (expand-file-name "mime/subclasses" dir)))
-            (when (file-readable-p file)
-              (with-temp-buffer
-                (insert-file-contents file)
-                (goto-char (point-min))
-                (while (not (eobp))
-                  (let ((line (string-trim
-                               (buffer-substring-no-properties
-                                (line-beginning-position)
-                                (line-end-position)))))
-                    (unless (or (string-empty-p line)
-                                (string-prefix-p "#" line))
-                      (let ((parts (split-string line)))
-                        (when (>= (length parts) 2)
-                          (let ((child (nth 0 parts))
-                                (parent (nth 1 parts)))
-                            (unless (member parent (gethash child table))
-                              (puthash child
-                                       (append (gethash child table)
-                                               (list parent))
-                                       table)))))))
-                  (forward-line 1))))))
-        (setq xdg-open-with--subclasses-cache table))))
+        (dolist (source sources)
+          (with-temp-buffer
+            (insert-file-contents (car source))
+            (goto-char (point-min))
+            (while (re-search-forward
+                    "^[ \t]*\\([^# \t\n]+\\)[ \t]+\\([^ \t\n]+\\)" nil t)
+              (let* ((child (match-string 1))
+                     (parent (match-string 2))
+                     (parents (gethash child table)))
+                (unless (member parent parents)
+                  (puthash child (append parents (list parent)) table))))))
+        (setq xdg-open-with--subclasses-cache (cons sources table))))
+    (cdr xdg-open-with--subclasses-cache)))
 
 (defun xdg-open-with--mime-ancestry (mime)
   "Return ordered list of MIME and its inherited parent MIME types."
@@ -352,24 +366,21 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
 
 (defun xdg-open-with--desktop-visible-p (table)
   "Return non-nil if desktop entry TABLE should be offered to the user."
-  (and (gethash "Name" table)
-       (gethash "Exec" table)
+  (and (not (string-blank-p (or (gethash "Name" table) "")))
+       (not (string-blank-p (or (gethash "Exec" table) "")))
        (or (not xdg-open-with-ignore-no-display)
            (and (not (xdg-open-with--desktop-truthy-p table "Hidden"))
                 (not (xdg-open-with--desktop-truthy-p table "NoDisplay"))
                 (let ((try-exec (gethash "TryExec" table)))
                   (or (null try-exec)
                       (string-empty-p try-exec)
-                      (file-executable-p try-exec)
                       (executable-find try-exec)))))))
 
 (defun xdg-open-with--read-desktop-entry (path)
-  "Read `.desktop' file at PATH into a plist (cached by mtime), or nil."
-  (when (and path (file-readable-p path))
-    (let* ((attrs (file-attributes path))
-           (mtime (and attrs (file-attribute-modification-time attrs)))
-           (cached (gethash path xdg-open-with--desktop-cache)))
-      (if (and cached (equal (car cached) mtime))
+  "Read the `.desktop' file at PATH into a cached plist, or return nil."
+  (when-let* ((path) (signature (xdg-open-with--file-signature path)))
+    (let ((cached (gethash path xdg-open-with--desktop-cache)))
+      (if (and cached (equal (car cached) signature))
           (cdr cached)
         (when-let* ((table (ignore-errors (xdg-desktop-read-file path))))
           (let ((entry (list :path path
@@ -384,7 +395,7 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
                              :terminal (xdg-open-with--desktop-truthy-p
                                         table "Terminal")
                              :table table)))
-            (puthash path (cons mtime entry) xdg-open-with--desktop-cache)
+            (puthash path (cons signature entry) xdg-open-with--desktop-cache)
             entry))))))
 
 (defun xdg-open-with--desktop-apps-for-mime (mime)
@@ -400,18 +411,6 @@ Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
             (when (xdg-open-with--desktop-visible-p (plist-get entry :table))
               (push entry entries))))))
     (nreverse entries)))
-
-(defun xdg-open-with--default-desktop-entry (mime &optional desktop-entries)
-  "Return the highest-priority desktop entry for MIME (or its parents), or nil.
-`xdg-mime-apps' already returns handlers ordered by XDG priority (with
-`mimeapps.list' defaults first).  DESKTOP-ENTRIES is used as fallback."
-  (or (cl-loop for m in (xdg-open-with--mime-ancestry mime)
-               for first = (car (xdg-mime-apps m))
-               when first
-               for entry = (xdg-open-with--read-desktop-entry first)
-               when entry
-               return entry)
-      (car desktop-entries)))
 
 (defun xdg-open-with--file-to-uri (file)
   "Convert expanded local FILE path to an RFC 8089 `file://' URI."
@@ -645,9 +644,8 @@ When WORKING-DIR is an existing directory, run from there."
 (defun xdg-open-with--launch-default (mime files &optional default-entry)
   "Open FILES with the system default handler for MIME.
 Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
-  (if-let* ((entry (or default-entry
-                       (xdg-open-with--default-desktop-entry mime))))
-      (xdg-open-with--launch-desktop entry files)
+  (if default-entry
+      (xdg-open-with--launch-desktop default-entry files)
     (unless (executable-find "xdg-open")
       (user-error "No default XDG handler or xdg-open found for %s" mime))
     (xdg-open-with--confirm-many "xdg-open" (length files) nil)
@@ -700,41 +698,48 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
   (cl-find-if (lambda (prefix) (string-prefix-p prefix mime))
               '("image/" "video/" "audio/" "text/")))
 
+(defun xdg-open-with--choice-key (candidate)
+  "Return a persistent key for CANDIDATE, or nil for temporary actions."
+  (let ((kind (plist-get candidate :kind))
+        (spec (plist-get candidate :spec)))
+    (pcase kind
+      ((or 'desktop 'default) (cons kind (plist-get spec :id)))
+      ('favorite
+       ;; Distinguish same-name launchers without saving command arguments.
+       (list kind (plist-get candidate :label)
+             (secure-hash 'sha256 (prin1-to-string (plist-get spec :command))))))))
+
+(defun xdg-open-with--history-match (key candidates)
+  "Return the unique candidate matching KEY among CANDIDATES.
+Accept labels from older versions only when unambiguous."
+  (when key
+    (let ((matches
+           (seq-filter
+            (lambda (candidate)
+              (if (stringp key)
+                  (equal key (plist-get candidate :label))
+                (equal key (xdg-open-with--choice-key candidate))))
+            candidates)))
+      (and (length= matches 1) (car matches)))))
+
 (defun xdg-open-with--last-choice (mime candidates)
-  "Return the remembered label for MIME present in CANDIDATES, or nil."
+  "Return the remembered candidate for MIME or its family in CANDIDATES."
   (when xdg-open-with-remember-last
-    (let* ((labels (mapcar (lambda (c) (plist-get c :label)) candidates))
-           (exact (cdr (assoc mime xdg-open-with-history))))
-      (cond
-       ((and exact (member exact labels)) exact)
-       (t
+    (or (xdg-open-with--history-match
+         (cdr (assoc mime xdg-open-with-history)) candidates)
         (when-let* ((family (xdg-open-with--mime-family mime)))
-          (cl-loop for (hist-mime . hist-label) in xdg-open-with-history
-                   when (and (string-prefix-p family hist-mime)
-                             (member hist-label labels))
-                   return hist-label)))))))
+          (cl-loop for (other . key) in xdg-open-with-history
+                   when (and (not (equal mime other))
+                             (string-prefix-p family other))
+                   thereis (xdg-open-with--history-match key candidates))))))
 
 (defun xdg-open-with--record-choice (mime choice)
   "Remember CHOICE as the last selected candidate for MIME."
-  (when (and xdg-open-with-remember-last
-             (memq (plist-get choice :kind) '(favorite default desktop)))
-    (let ((label (plist-get choice :label)))
-      (setq xdg-open-with-history
-            (cons (cons mime label)
-                  (cl-remove mime xdg-open-with-history
-                             :key #'car :test #'equal))))))
-
-(defun xdg-open-with--promote-recent (candidates last-label)
-  "Move candidate matching LAST-LABEL to the front of CANDIDATES."
-  (if-let* ((last-label)
-            (cand (cl-find-if (lambda (c) (equal (plist-get c :label) last-label))
-                              candidates)))
-      (let* ((rest (cl-remove cand candidates :count 1 :test #'eq))
-             (promoted (copy-sequence cand)))
-        (unless (equal (plist-get promoted :group) "Favorites")
-          (setq promoted (plist-put promoted :group "Recent")))
-        (cons promoted rest))
-    candidates))
+  (when-let* ((xdg-open-with-remember-last)
+              (key (xdg-open-with--choice-key choice)))
+    (setq xdg-open-with-history
+          (cons (cons mime key)
+                (cl-remove mime xdg-open-with-history :key #'car :test #'equal)))))
 
 (defun xdg-open-with--favorite-annotation (app-spec)
   "Return a short command preview string for favorite APP-SPEC."
@@ -757,9 +762,9 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
 
 (defun xdg-open-with--make-candidates (mime favorites desktop-entries)
   "Build ordered candidate plists for MIME from FAVORITES and DESKTOP-ENTRIES."
-  (let* ((default-entry (xdg-open-with--default-desktop-entry
-                         mime desktop-entries))
-         candidates)
+  ;; Discovery already filtered handlers in XDG priority order.
+  (let ((default-entry (car desktop-entries))
+        candidates)
     (dolist (spec favorites)
       (let ((label (or (plist-get spec :label)
                        (let ((cmd (plist-get spec :command)))
@@ -784,23 +789,20 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
                   :kind 'default
                   :spec nil)
             candidates))
-    (if (eq xdg-open-with-menu-style 'two-step)
-        (when desktop-entries
-          (push (list :label "Choose application..."
-                      :group "Applications"
-                      :annotation "Select from installed XDG applications"
-                      :kind 'choose
-                      :spec nil)
-                candidates))
-      (dolist (pair (xdg-open-with--disambiguate-desktop-entries desktop-entries))
-        (let ((label (car pair))
-              (entry (cdr pair)))
-          (push (list :label label
-                      :group "Applications"
-                      :annotation (or (plist-get entry :comment) "")
-                      :kind 'desktop
-                      :spec entry)
-                candidates))))
+    (when (and desktop-entries (eq xdg-open-with-menu-style 'two-step))
+      (push (list :label "Choose application..."
+                  :group "Applications"
+                  :annotation "Select from installed XDG applications"
+                  :kind 'choose)
+            candidates))
+    (dolist (pair (xdg-open-with--disambiguate-desktop-entries desktop-entries))
+      (let ((entry (cdr pair)))
+        (push (list :label (car pair)
+                    :group "Applications"
+                    :annotation (or (plist-get entry :comment) "")
+                    :kind 'desktop
+                    :spec entry)
+              candidates)))
     (when xdg-open-with-allow-custom-command
       (push (list :label "Custom command..."
                   :group "Other"
@@ -810,15 +812,29 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
             candidates))
     (nreverse candidates)))
 
-(defun xdg-open-with--complete-candidates (prompt candidates &optional default-label)
-  "Run `completing-read' with PROMPT over CANDIDATES preserving order.
-When DEFAULT-LABEL is non-nil, pass it as the default selection."
+(defun xdg-open-with--completion-label (candidate table)
+  "Return a visibly unique label for CANDIDATE in completion TABLE."
+  (let ((label (plist-get candidate :label)))
+    (if (not (gethash label table))
+        label
+      (let* ((tag (or (plist-get (plist-get candidate :spec) :id)
+                      (plist-get candidate :kind)))
+             (base (format "%s (%s)" label tag))
+             (unique base)
+             (n 1))
+        (while (gethash unique table)
+          (setq unique (format "%s %d" base (cl-incf n))))
+        unique))))
+
+(defun xdg-open-with--complete-candidates (prompt candidates &optional recent)
+  "Read a candidate from CANDIDATES with PROMPT, defaulting to RECENT."
   (let* ((table (make-hash-table :test #'equal))
+         default-label
+         ;; Assign labels before promotion so they stay stable across calls.
          (labels (mapcar (lambda (cand)
-                           (let ((label (plist-get cand :label)))
-                             ;; Ensure unique keys if a favorite shares a label.
-                             (while (gethash label table)
-                               (setq label (concat label " ")))
+                           (let ((label (xdg-open-with--completion-label cand table)))
+                             (when (eq cand recent)
+                               (setq default-label label))
                              (puthash label cand table)
                              label))
                          candidates))
@@ -835,7 +851,10 @@ When DEFAULT-LABEL is non-nil, pass it as the default selection."
             (if transform
                 cand-label
               (when-let* ((cand (gethash cand-label table)))
-                (plist-get cand :group)))))
+                (if (and (eq cand recent)
+                         (not (eq (plist-get cand :kind) 'favorite)))
+                    "Recent"
+                  (plist-get cand :group))))))
          (collection
           (lambda (string pred action)
             (if (eq action 'metadata)
@@ -844,25 +863,28 @@ When DEFAULT-LABEL is non-nil, pass it as the default selection."
                   (cycle-sort-function . identity)
                   (annotation-function . ,annot-fn)
                   (group-function . ,group-fn))
-              (complete-with-action action labels string pred))))
-         (chosen (completing-read prompt collection nil t nil nil default-label)))
-    (gethash chosen table)))
+              (complete-with-action action labels string pred)))))
+    (when default-label
+      (setq labels (cons default-label (delq default-label labels))))
+    (gethash (completing-read prompt collection nil t nil nil default-label)
+             table)))
 
-(defun xdg-open-with--choose-desktop-app (mime desktop-entries)
-  "Prompt for an installed XDG desktop entry from DESKTOP-ENTRIES for MIME."
-  (unless desktop-entries
-    (user-error "No XDG desktop applications found for %s" mime))
-  (let* ((cands
-          (mapcar (lambda (pair)
-                    (list :label (car pair)
-                          :group "Applications"
-                          :annotation (or (plist-get (cdr pair) :comment) "")
-                          :kind 'desktop
-                          :spec (cdr pair)))
-                  (xdg-open-with--disambiguate-desktop-entries desktop-entries)))
-         (choice (xdg-open-with--complete-candidates
-                  (format "Open %s with: " mime) cands)))
-    (plist-get choice :spec)))
+(defun xdg-open-with--read-choice (prompt mime candidates)
+  "Read a launcher for MIME from CANDIDATES using PROMPT and the menu style."
+  (let* ((recent (xdg-open-with--last-choice mime candidates))
+         (two-step (eq xdg-open-with-menu-style 'two-step))
+         (desktop-p (lambda (cand) (eq (plist-get cand :kind) 'desktop)))
+         (menu (if two-step
+                   (seq-remove (lambda (cand)
+                                 (and (not (eq cand recent))
+                                      (funcall desktop-p cand)))
+                               candidates)
+                 candidates))
+         (choice (xdg-open-with--complete-candidates prompt menu recent)))
+    (if (eq (plist-get choice :kind) 'choose)
+        (xdg-open-with--complete-candidates
+         (format "Open %s with: " mime) (seq-filter desktop-p candidates))
+      choice)))
 
 ;;; Target resolution
 
@@ -917,19 +939,15 @@ file, Embark targets, or prompts (also forced with \\[universal-argument])."
       (pcase-let* ((`(,mime . ,group-files) group)
                    (favorites (xdg-open-with--favorites-for-mime mime))
                    (desktop-entries (xdg-open-with--desktop-apps-for-mime mime))
-                   (raw-candidates (xdg-open-with--make-candidates
-                                    mime favorites desktop-entries))
-                   (last-label (xdg-open-with--last-choice mime raw-candidates))
-                   (candidates (xdg-open-with--promote-recent
-                                raw-candidates last-label))
+                   (candidates (xdg-open-with--make-candidates
+                                mime favorites desktop-entries))
                    (count (length group-files))
                    (no-xdg (if desktop-entries "" " (no XDG apps)"))
                    (prompt (if (> count 1)
                                (format "Open %d %s files%s with: "
                                        count mime no-xdg)
                              (format "Open %s%s with: " mime no-xdg)))
-                   (choice (xdg-open-with--complete-candidates
-                            prompt candidates last-label)))
+                   (choice (xdg-open-with--read-choice prompt mime candidates)))
         (pcase (plist-get choice :kind)
           ('favorite
            (xdg-open-with--launch-favorite (plist-get choice :spec) group-files))
@@ -938,10 +956,6 @@ file, Embark targets, or prompts (also forced with \\[universal-argument])."
             mime group-files (plist-get choice :spec)))
           ('desktop
            (xdg-open-with--launch-desktop (plist-get choice :spec) group-files))
-          ('choose
-           (xdg-open-with--launch-desktop
-            (xdg-open-with--choose-desktop-app mime desktop-entries)
-            group-files))
           ('custom
            (xdg-open-with--launch-custom group-files)))
         (xdg-open-with--record-choice mime choice)))))

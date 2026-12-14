@@ -17,7 +17,9 @@ entries and custom favorite launchers.
   =text/plain= applications and defaults automatically.
 - *Remembers your last choice:* promotes the last selected app per MIME
   type (and across =image/*=, =video/*=, =audio/*=, =text/*= families) to
-  the top of the list so pressing =RET= reuses it immediately. Add
+  the top of the list so pressing =RET= reuses it immediately. In the
+  two-step menu, the last app appears in the first prompt. Favorites
+  and desktop apps with the same name have distinct labels. Add
   =xdg-open-with-history= to =savehist-additional-variables= to persist
   across restarts.
 - *Unified grouped menu:* displays your favorites, the system default
@@ -25,7 +27,7 @@ entries and custom favorite launchers.
   comments and disambiguated when names collide), and an optional ad-hoc
   command prompt in a single =completing-read= menu (or a two-step menu if
   preferred).
-- *Spec-compliant XDG launcher:* expands =%f=, =%F=, =%u=, =%U=, =%i=,
+- *XDG launcher:* expands =%f=, =%F=, =%u=, =%U=, =%i=,
   =%c=, =%k=, and =%%= in place, percent-encodes =file://= URIs, honors
   =Path=, =Hidden=, =NoDisplay=, =TryExec=, and wraps =Terminal=true= apps
   in your terminal emulator.
@@ -99,13 +101,19 @@ Run =doom sync= and restart Emacs.
 | =xdg-open-with=                 | Open Dired marks, current file, Embark targets, or prompted file.  |
 | =xdg-open-with-parent-directory= | Open the parent directory (or directories) of the target file(s). |
 | =xdg-open-with-directory=       | Open =default-directory= (or prompt with =C-u=).                  |
+| =xdg-open-with-clear-cache=     | Clear MIME rules, desktop entries and Emacs XDG associations.     |
 | =xdg-open-with-mime-type=       | Public helper returning the MIME type string for a local path.     |
 | =xdg-open-with-group-files=     | Public helper grouping file paths into an alist by MIME type.      |
 
 * Configuration
 
-Works out of the box with no configuration using your system's XDG
-associations.
+The default handler is the first application in XDG priority order that
+passes the menu filters. If none qualify, the default action uses =xdg-open=.
+
+Automatic detection checks compound suffixes such as =.tar.gz= and honors
+case-sensitive XDG rules. It reloads changed MIME rules automatically.
+If an installed app or an association is missing, run
+=M-x xdg-open-with-clear-cache=. This keeps your selection history.
 
 | Option                                | Default    | Description                                                     |
 |---------------------------------------+------------+-----------------------------------------------------------------|

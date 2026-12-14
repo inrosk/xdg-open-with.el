@@ -11,7 +11,7 @@
 - Combine custom favorites (=xdg-open-with-favorites=), system default
   handlers, installed XDG =.desktop= entries, and ad-hoc commands in a
   grouped, annotated completion menu (with optional two-step mode).
-- Implement Desktop Entry =Exec== field-code expansion (=%f=, =%F=, =%u=,
+- Implement Desktop Entry =Exec= field-code expansion (=%f=, =%F=, =%u=,
   =%U=, =%i=, =%c=, =%k=, =%%=), RFC 8089 =file://= URI percent-encoding,
   =Path=, =Terminal=true=, =Hidden=/=NoDisplay=/=TryExec= filtering, and
   duplicate-name disambiguation.
@@ -20,3 +20,8 @@
   clearly indicate =(no XDG apps)= when no handlers are registered.
 - Remember the last chosen app per MIME type (=xdg-open-with-remember-last=
   and =savehist=-compatible =xdg-open-with-history=).
+- Use the same filtered XDG entries for the default and application list.
+- Remember selections across both menus and distinguish same-name apps.
+  Older history labels still work when they identify a single candidate.
+- Match compound and case-sensitive suffixes, batch content checks in file
+  order, and reload changed MIME data. Add =xdg-open-with-clear-cache=.

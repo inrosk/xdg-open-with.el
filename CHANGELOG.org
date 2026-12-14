@@ -1,0 +1,17 @@
+#+title: xdg-open-with.el changelog
+
+* 0.1.0 (unreleased)
+
+- Open marked Dired files, current buffer files, Embark single/multi
+  targets, or prompted paths in external applications grouped by MIME
+  type.
+- Provide =xdg-open-with=, =xdg-open-with-parent-directory=,
+  =xdg-open-with-directory=, =xdg-open-with-mime-type=, and
+  =xdg-open-with-group-files=.
+- Combine custom favorites (=xdg-open-with-favorites=), system default
+  handlers, installed XDG =.desktop= entries, and ad-hoc commands in a
+  grouped, annotated completion menu (with optional two-step mode).
+- Implement Desktop Entry =Exec== field-code expansion (=%f=, =%F=, =%u=,
+  =%U=, =%i=, =%c=, =%k=, =%%=), RFC 8089 =file://= URI percent-encoding,
+  =Path=, =Terminal=true=, =Hidden=/=NoDisplay=/=TryExec= filtering, and
+  duplicate-name disambiguation.

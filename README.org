@@ -1,0 +1,215 @@
+#+title: xdg-open-with.el
+
+Open files and directories in external applications from Dired, file
+buffers, Embark, or anywhere in Emacs using freedesktop XDG desktop
+entries and custom favorite launchers.
+
+[[file:docs/menu.png]]
+
+* Highlights
+
+- *Works everywhere:* opens marked Dired files, the current buffer's file,
+  Embark single- or multi-target candidates, or prompts when called with
+  =C-u= or outside a file buffer.
+- *MIME grouping:* when multiple files of different types are marked,
+  files are grouped by MIME type and prompted once per group.
+- *Unified grouped menu:* displays your favorites, the system default
+  handler, installed XDG =.desktop= applications (annotated with their
+  comments and disambiguated when names collide), and an optional ad-hoc
+  command prompt in a single =completing-read= menu (or a two-step menu if
+  preferred).
+- *Spec-compliant XDG launcher:* expands =%f=, =%F=, =%u=, =%U=, =%i=,
+  =%c=, =%k=, and =%%= in place, percent-encodes =file://= URIs, honors
+  =Path=, =Hidden=, =NoDisplay=, =TryExec=, and wraps =Terminal=true= apps
+  in your terminal emulator.
+- *Multi-file safety:* batches files for apps that support multiple
+  arguments (=%F=/=%U= or =:can-multi t=), and confirms before spawning
+  many separate instances otherwise.
+
+* Requirements
+
+- Emacs 29.1 or later.
+- An XDG-compliant desktop environment (Linux / BSD) with =xdg-mime=
+  and/or =file(1)= installed for MIME detection.
+
+* Installation
+
+** Vanilla Emacs
+
+Run =M-x package-vc-install= and enter this repository URL:
+
+#+begin_example
+https://github.com/inrosk/xdg-open-with.el
+#+end_example
+
+#+begin_src emacs-lisp
+(require 'xdg-open-with)
+#+end_src
+
+** use-package
+
+Emacs 30 and later support the built-in =:vc= keyword. On Emacs 29, install
+with =package-vc-install= first and omit the =:vc= line.
+
+#+begin_src emacs-lisp
+(use-package xdg-open-with
+  :vc (:url "https://github.com/inrosk/xdg-open-with.el" :rev :newest)
+  :bind (:map dired-mode-map
+         ("C-c C-o" . xdg-open-with)))
+#+end_src
+
+** straight.el
+
+#+begin_src emacs-lisp
+(straight-use-package
+ '(xdg-open-with :type git :host github :repo "inrosk/xdg-open-with.el"))
+#+end_src
+
+** Doom Emacs
+
+In =packages.el=:
+
+#+begin_src emacs-lisp
+(package! xdg-open-with
+  :recipe (:host github :repo "inrosk/xdg-open-with.el"))
+#+end_src
+
+In =config.el=:
+
+#+begin_src emacs-lisp
+(use-package! xdg-open-with
+  :commands (xdg-open-with
+             xdg-open-with-parent-directory
+             xdg-open-with-directory))
+#+end_src
+
+Run =doom sync= and restart Emacs.
+
+* Commands and helpers
+
+| Symbol                          | Description                                                        |
+|---------------------------------+--------------------------------------------------------------------|
+| =xdg-open-with=                 | Open Dired marks, current file, Embark targets, or prompted file.  |
+| =xdg-open-with-parent-directory= | Open the parent directory (or directories) of the target file(s). |
+| =xdg-open-with-directory=       | Open =default-directory= (or prompt with =C-u=).                  |
+| =xdg-open-with-mime-type=       | Public helper returning the MIME type string for a local path.     |
+| =xdg-open-with-group-files=     | Public helper grouping file paths into an alist by MIME type.      |
+
+* Configuration
+
+Works out of the box with no configuration using your system's XDG
+associations.
+
+| Option                                | Default    | Description                                                     |
+|---------------------------------------+------------+-----------------------------------------------------------------|
+| =xdg-open-with-favorites=             | =nil=      | Alist of =(MIME-PATTERN . APP-SPECS)= for custom launchers.     |
+| =xdg-open-with-menu-style=            | ='unified= | ='unified= (single grouped menu) or ='two-step=.                |
+| =xdg-open-with-mime-detector=         | ='auto=    | ='auto= (=xdg-mime=, =file=, =mailcap=), ='xdg-mime=, ='file=, or fn. |
+| =xdg-open-with-terminal-command=      | =nil=      | Command prefix for =Terminal=true= apps (auto-detected if nil). |
+| =xdg-open-with-confirm-threshold=     | =3=        | Confirm before launching this many separate app instances.      |
+| =xdg-open-with-allow-custom-command=  | =t=        | Include a "Custom command..." entry (supports =%f= / =%F=).     |
+| =xdg-open-with-ignore-no-display=     | =t=        | Skip =Hidden=, =NoDisplay=, and missing =TryExec= entries.      |
+
+** Favorite applications
+
+Each key in =xdg-open-with-favorites= is matched either as an exact MIME
+type or a regular expression. Each app spec plist supports =:label=,
+=:command= (string or list), =:can-multi=, =:dynamic-args=, =:terminal=,
+and =:directory=:
+
+#+begin_src emacs-lisp
+(setq xdg-open-with-terminal-command '("alacritty" "-e")
+      xdg-open-with-favorites
+      '(("^image/"
+         (:label "feh" :command ("feh" "--auto-zoom") :can-multi t)
+         (:label "gimp" :command "gimp" :can-multi t))
+        ("^video/"
+         (:label "mpv" :command "mpv" :can-multi t))
+        ("application/pdf"
+         (:label "zathura" :command "zathura")
+         (:label "okular" :command "okular" :can-multi t))
+        ("^text/"
+         (:label "nvim" :command "nvim" :terminal t :can-multi t)
+         (:label "vscode" :command "code" :can-multi t))
+        ("inode/directory"
+         (:label "terminal" :command ("alacritty" "--working-directory"))
+         (:label "vscode" :command "code" :can-multi t))))
+#+end_src
+
+*** Dynamic arguments (=:dynamic-args=)
+
+=:dynamic-args= computes extra command-line arguments at launch time. Pass
+either a single zero-argument function or a list of zero-argument
+functions. Each function may return:
+
+- =nil= (adds nothing),
+- a single string (appended as one argument), or
+- a list of strings (spliced in order before the file path arguments).
+
+For example, compute window geometry from the current display, pass a
+theme-matching flag, or jump to the current line when opening a file
+buffer in Neovim:
+
+#+begin_src emacs-lisp
+(defun my/feh-geometry-args ()
+  "Fit `feh' to 80% of the current display."
+  (list "--geometry"
+        (format "%dx%d"
+                (round (* 0.8 (display-pixel-width)))
+                (round (* 0.8 (display-pixel-height))))))
+
+(defun my/nvim-line-arg ()
+  "Jump to the current line when invoked from a file buffer."
+  (when (buffer-file-name)
+    (format "+%d" (line-number-at-pos))))
+
+(defun my/theme-flag ()
+  "Return a CLI flag matching Emacs's active background mode."
+  (if (eq (frame-parameter nil 'background-mode) 'dark)
+      "--dark"
+    "--light"))
+
+(setq xdg-open-with-favorites
+      '(("^image/"
+         (:label "feh-fit"
+          :command ("feh" "--scale-down")
+          :dynamic-args (my/feh-geometry-args)))
+        ("^text/"
+         (:label "nvim"
+          :command "nvim"
+          :terminal t
+          :dynamic-args (my/nvim-line-arg)))
+        ("application/pdf"
+         (:label "viewer"
+          :command "my-pdf-viewer"
+          :dynamic-args (my/theme-flag)))))
+#+end_src
+
+** Embark integration
+
+=xdg-open-with= and =xdg-open-with-parent-directory= work directly as
+single- and multi-target [[https://github.com/oantolin/embark][Embark]] actions:
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'embark
+  (add-to-list 'embark-multitarget-actions #'xdg-open-with)
+  (add-to-list 'embark-multitarget-actions #'xdg-open-with-parent-directory)
+  (keymap-set embark-file-map "x" #'xdg-open-with)
+  (keymap-set embark-file-map "X" #'xdg-open-with-parent-directory))
+#+end_src
+
+* Development
+
+Run byte-compilation and the ERT test suite from the repository root:
+
+#+begin_src sh
+emacs -Q --batch -L . \
+  --eval '(setq byte-compile-error-on-warn t)' \
+  -f batch-byte-compile xdg-open-with.el test/xdg-open-with-test.el
+
+emacs -Q --batch -L . \
+  -l test/xdg-open-with-test.el \
+  -f ert-run-tests-batch-and-exit
+#+end_src
+
+See the [[file:CHANGELOG.org][changelog]] for release notes. Licensed under [[file:LICENSE][GPL-3.0-or-later]].

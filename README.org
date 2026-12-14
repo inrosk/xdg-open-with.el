@@ -11,8 +11,15 @@ entries and custom favorite launchers.
 - *Works everywhere:* opens marked Dired files, the current buffer's file,
   Embark single- or multi-target candidates, or prompts when called with
   =C-u= or outside a file buffer.
-- *MIME grouping:* when multiple files of different types are marked,
-  files are grouped by MIME type and prompted once per group.
+- *MIME grouping & subclass inheritance:* marked files are grouped by MIME
+  type and prompted once per group. Follows freedesktop =mime/subclasses=
+  inheritance so subtypes like =text/org= or =application/json= inherit
+  =text/plain= applications and defaults automatically.
+- *Remembers your last choice:* promotes the last selected app per MIME
+  type (and across =image/*=, =video/*=, =audio/*=, =text/*= families) to
+  the top of the list so pressing =RET= reuses it immediately. Add
+  =xdg-open-with-history= to =savehist-additional-variables= to persist
+  across restarts.
 - *Unified grouped menu:* displays your favorites, the system default
   handler, installed XDG =.desktop= applications (annotated with their
   comments and disambiguated when names collide), and an optional ad-hoc
@@ -109,6 +116,8 @@ associations.
 | =xdg-open-with-confirm-threshold=     | =3=        | Confirm before launching this many separate app instances.      |
 | =xdg-open-with-allow-custom-command=  | =t=        | Include a "Custom command..." entry (supports =%f= / =%F=).     |
 | =xdg-open-with-ignore-no-display=     | =t=        | Skip =Hidden=, =NoDisplay=, and missing =TryExec= entries.      |
+| =xdg-open-with-follow-mime-subclasses= | =t=       | Inherit handlers from parent MIME types (=mime/subclasses=).    |
+| =xdg-open-with-remember-last=         | =t=        | Promote the last picked app per MIME type to the top.           |
 
 ** Favorite applications
 

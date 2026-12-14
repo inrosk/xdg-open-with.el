@@ -104,6 +104,29 @@ Also skips entries whose `TryExec' binary cannot be found in variable
 `exec-path'."
   :type 'boolean)
 
+(defcustom xdg-open-with-follow-mime-subclasses t
+  "When non-nil, follow freedesktop `mime/subclasses' inheritance.
+For example, `text/org' and `application/json' inherit applications and
+default handlers registered for `text/plain' when none are registered
+for the more specific subtype."
+  :type 'boolean)
+
+(defcustom xdg-open-with-remember-last t
+  "When non-nil, remember the last selected application per MIME type.
+The remembered candidate is promoted to the top of the completion list
+and passed as the default to `completing-read', so pressing RET reuses
+it immediately.  Choices are stored in `xdg-open-with-history', which
+can be added to `savehist-additional-variables' for persistence."
+  :type 'boolean)
+
+(defvar xdg-open-with-history nil
+  "Alist of (MIME . LABEL) recording the last chosen app per MIME type.
+Add this variable to `savehist-additional-variables' to persist choices
+across Emacs sessions.")
+
+(defvar xdg-open-with--subclasses-cache nil
+  "Cached hash table mapping MIME types to parent MIME types from XDG.")
+
 (defconst xdg-open-with--uri-allowed-chars
   (let ((table (copy-sequence url-path-allowed-chars)))
     (aset table ?% nil)
@@ -158,6 +181,58 @@ Also skips entries whose `TryExec' binary cannot be found in variable
 
 ;;; Desktop entry discovery and Exec expansion
 
+(defun xdg-open-with--load-subclasses ()
+  "Load and cache XDG `mime/subclasses' parent mappings."
+  (or xdg-open-with--subclasses-cache
+      (let ((table (make-hash-table :test #'equal)))
+        (dolist (dir (cons (xdg-data-home) (xdg-data-dirs)))
+          (let ((file (expand-file-name "mime/subclasses" dir)))
+            (when (file-readable-p file)
+              (with-temp-buffer
+                (insert-file-contents file)
+                (goto-char (point-min))
+                (while (not (eobp))
+                  (let ((line (string-trim
+                               (buffer-substring-no-properties
+                                (line-beginning-position)
+                                (line-end-position)))))
+                    (unless (or (string-empty-p line)
+                                (string-prefix-p "#" line))
+                      (let ((parts (split-string line)))
+                        (when (>= (length parts) 2)
+                          (let ((child (nth 0 parts))
+                                (parent (nth 1 parts)))
+                            (unless (member parent (gethash child table))
+                              (puthash child
+                                       (append (gethash child table)
+                                               (list parent))
+                                       table)))))))
+                  (forward-line 1))))))
+        (setq xdg-open-with--subclasses-cache table))))
+
+(defun xdg-open-with--mime-ancestry (mime)
+  "Return ordered list of MIME and its inherited parent MIME types."
+  (if (not xdg-open-with-follow-mime-subclasses)
+      (list mime)
+    (let ((subclasses (xdg-open-with--load-subclasses))
+          (visited (make-hash-table :test #'equal))
+          (queue (list mime))
+          result)
+      (puthash mime t visited)
+      (while queue
+        (let ((cur (pop queue)))
+          (push cur result)
+          (dolist (parent (gethash cur subclasses))
+            (unless (gethash parent visited)
+              (puthash parent t visited)
+              (setq queue (append queue (list parent)))))
+          ;; Per Shared MIME-info spec, every text/* type subclasses text/plain.
+          (when (and (string-prefix-p "text/" cur)
+                     (not (gethash "text/plain" visited)))
+            (puthash "text/plain" t visited)
+            (setq queue (append queue (list "text/plain"))))))
+      (nreverse result))))
+
 (defun xdg-open-with--desktop-truthy-p (table key)
   "Return non-nil if KEY in desktop entry TABLE is \"true\"."
   (equal (downcase (or (gethash key table) "")) "true"))
@@ -191,38 +266,44 @@ Also skips entries whose `TryExec' binary cannot be found in variable
             :table table))))
 
 (defun xdg-open-with--desktop-apps-for-mime (mime)
-  "Return visible desktop entry plists registered for MIME."
-  (let ((paths (delete-dups (copy-sequence (xdg-mime-apps mime))))
-        (seen-ids (make-hash-table :test #'equal))
+  "Return visible desktop entry plists registered for MIME or its parents."
+  (let ((seen-ids (make-hash-table :test #'equal))
         entries)
-    (dolist (path paths)
-      (when-let* ((entry (xdg-open-with--read-desktop-entry path))
-                  (id (plist-get entry :id)))
-        (unless (gethash id seen-ids)
-          (puthash id t seen-ids)
-          (when (xdg-open-with--desktop-visible-p (plist-get entry :table))
-            (push entry entries)))))
+    (dolist (candidate-mime (xdg-open-with--mime-ancestry mime))
+      (dolist (path (xdg-mime-apps candidate-mime))
+        (when-let* ((entry (xdg-open-with--read-desktop-entry path))
+                    (id (plist-get entry :id)))
+          (unless (gethash id seen-ids)
+            (puthash id t seen-ids)
+            (when (xdg-open-with--desktop-visible-p (plist-get entry :table))
+              (push entry entries))))))
     (nreverse entries)))
 
 (defun xdg-open-with--default-desktop-entry (mime &optional desktop-entries)
-  "Return the default desktop entry plist for MIME, or nil.
+  "Return the default desktop entry plist for MIME (or its parents), or nil.
 DESKTOP-ENTRIES, when supplied, is searched before re-querying XDG."
-  (let* ((default-id (xdg-open-with--run-stdout "xdg-mime" "query" "default" mime))
-         (paths (xdg-mime-apps mime))
-         (match-path (and default-id
-                          (seq-find (lambda (p)
-                                      (string= default-id
-                                               (file-name-nondirectory p)))
-                                    paths))))
-    (cond
-     (match-path
-      (or (seq-find (lambda (e) (equal (plist-get e :path) match-path))
-                    desktop-entries)
-          (xdg-open-with--read-desktop-entry match-path)))
-     (desktop-entries
-      (car desktop-entries))
-     (paths
-      (xdg-open-with--read-desktop-entry (car paths))))))
+  (let* ((ancestry (xdg-open-with--mime-ancestry mime))
+         (matched
+          (cl-loop for m in ancestry
+                   for default-id = (xdg-open-with--run-stdout
+                                     "xdg-mime" "query" "default" m)
+                   when default-id
+                   for path = (seq-find
+                               (lambda (p)
+                                 (string= default-id
+                                          (file-name-nondirectory p)))
+                               (xdg-mime-apps m))
+                   when path
+                   return (or (seq-find
+                               (lambda (e) (equal (plist-get e :path) path))
+                               desktop-entries)
+                              (xdg-open-with--read-desktop-entry path)))))
+    (or matched
+        (car desktop-entries)
+        (cl-loop for m in ancestry
+                 for first = (car (xdg-mime-apps m))
+                 when first
+                 return (xdg-open-with--read-desktop-entry first)))))
 
 (defun xdg-open-with--file-to-uri (file)
   "Convert expanded local FILE path to an RFC 8089 `file://' URI."
@@ -504,7 +585,48 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
       (dolist (cmd commands)
         (xdg-open-with--spawn cmd)))))
 
-;;; Completion UI
+;;; History and completion UI
+
+(defun xdg-open-with--mime-family (mime)
+  "Return the major MIME family prefix for coherent history sharing, or nil."
+  (cl-find-if (lambda (prefix) (string-prefix-p prefix mime))
+              '("image/" "video/" "audio/" "text/")))
+
+(defun xdg-open-with--last-choice (mime candidates)
+  "Return the remembered label for MIME present in CANDIDATES, or nil."
+  (when xdg-open-with-remember-last
+    (let* ((labels (mapcar (lambda (c) (plist-get c :label)) candidates))
+           (exact (cdr (assoc mime xdg-open-with-history))))
+      (cond
+       ((and exact (member exact labels)) exact)
+       (t
+        (when-let* ((family (xdg-open-with--mime-family mime)))
+          (cl-loop for (hist-mime . hist-label) in xdg-open-with-history
+                   when (and (string-prefix-p family hist-mime)
+                             (member hist-label labels))
+                   return hist-label)))))))
+
+(defun xdg-open-with--record-choice (mime choice)
+  "Remember CHOICE as the last selected candidate for MIME."
+  (when (and xdg-open-with-remember-last
+             (memq (plist-get choice :kind) '(favorite default desktop)))
+    (let ((label (plist-get choice :label)))
+      (setq xdg-open-with-history
+            (cons (cons mime label)
+                  (cl-remove mime xdg-open-with-history
+                             :key #'car :test #'equal))))))
+
+(defun xdg-open-with--promote-recent (candidates last-label)
+  "Move candidate matching LAST-LABEL to the front of CANDIDATES."
+  (if-let* ((last-label)
+            (cand (cl-find-if (lambda (c) (equal (plist-get c :label) last-label))
+                              candidates)))
+      (let* ((rest (cl-remove cand candidates :count 1 :test #'eq))
+             (promoted (copy-sequence cand)))
+        (unless (equal (plist-get promoted :group) "Favorites")
+          (setq promoted (plist-put promoted :group "Recent")))
+        (cons promoted rest))
+    candidates))
 
 (defun xdg-open-with--favorite-annotation (app-spec)
   "Return a short command preview string for favorite APP-SPEC."
@@ -529,8 +651,6 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
   "Build ordered candidate plists for MIME from FAVORITES and DESKTOP-ENTRIES."
   (let* ((default-entry (xdg-open-with--default-desktop-entry
                          mime desktop-entries))
-         (default-name (or (and default-entry (plist-get default-entry :name))
-                           "xdg-open"))
          candidates)
     (dolist (spec favorites)
       (let ((label (or (plist-get spec :label)
@@ -542,21 +662,28 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
                     :kind 'favorite
                     :spec spec)
               candidates)))
-    (push (list :label (format "Default (%s)" default-name)
-                :group "Default"
-                :annotation (or (and default-entry
-                                     (plist-get default-entry :comment))
-                                "System default handler")
-                :kind 'default
-                :spec default-entry)
-          candidates)
-    (if (eq xdg-open-with-menu-style 'two-step)
-        (push (list :label "Choose application..."
-                    :group "Applications"
-                    :annotation "Select from installed XDG applications"
-                    :kind 'choose
-                    :spec nil)
+    (if default-entry
+        (push (list :label (format "Default (%s)" (plist-get default-entry :name))
+                    :group "Default"
+                    :annotation (or (plist-get default-entry :comment)
+                                    "System default handler")
+                    :kind 'default
+                    :spec default-entry)
               candidates)
+      (push (list :label "Default (xdg-open fallback)"
+                  :group "Default"
+                  :annotation (format "No default app registered for %s" mime)
+                  :kind 'default
+                  :spec nil)
+            candidates))
+    (if (eq xdg-open-with-menu-style 'two-step)
+        (when desktop-entries
+          (push (list :label "Choose application..."
+                      :group "Applications"
+                      :annotation "Select from installed XDG applications"
+                      :kind 'choose
+                      :spec nil)
+                candidates))
       (dolist (pair (xdg-open-with--disambiguate-desktop-entries desktop-entries))
         (let ((label (car pair))
               (entry (cdr pair)))
@@ -575,8 +702,9 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
             candidates))
     (nreverse candidates)))
 
-(defun xdg-open-with--complete-candidates (prompt candidates)
-  "Run `completing-read' with PROMPT over CANDIDATES preserving order."
+(defun xdg-open-with--complete-candidates (prompt candidates &optional default-label)
+  "Run `completing-read' with PROMPT over CANDIDATES preserving order.
+When DEFAULT-LABEL is non-nil, pass it as the default selection."
   (let* ((table (make-hash-table :test #'equal))
          (labels (mapcar (lambda (cand)
                            (let ((label (plist-get cand :label)))
@@ -609,7 +737,7 @@ Uses DEFAULT-ENTRY when provided, falling back to `xdg-open'."
                   (annotation-function . ,annot-fn)
                   (group-function . ,group-fn))
               (complete-with-action action labels string pred))))
-         (chosen (completing-read prompt collection nil t)))
+         (chosen (completing-read prompt collection nil t nil nil default-label)))
     (gethash chosen table)))
 
 (defun xdg-open-with--choose-desktop-app (mime desktop-entries)
@@ -681,13 +809,19 @@ file, Embark targets, or prompts (also forced with \\[universal-argument])."
       (pcase-let* ((`(,mime . ,group-files) group)
                    (favorites (xdg-open-with--favorites-for-mime mime))
                    (desktop-entries (xdg-open-with--desktop-apps-for-mime mime))
-                   (candidates (xdg-open-with--make-candidates
-                                mime favorites desktop-entries))
+                   (raw-candidates (xdg-open-with--make-candidates
+                                    mime favorites desktop-entries))
+                   (last-label (xdg-open-with--last-choice mime raw-candidates))
+                   (candidates (xdg-open-with--promote-recent
+                                raw-candidates last-label))
                    (count (length group-files))
+                   (no-xdg (if desktop-entries "" " (no XDG apps)"))
                    (prompt (if (> count 1)
-                               (format "Open %d %s files with: " count mime)
-                             (format "Open %s with: " mime)))
-                   (choice (xdg-open-with--complete-candidates prompt candidates)))
+                               (format "Open %d %s files%s with: "
+                                       count mime no-xdg)
+                             (format "Open %s%s with: " mime no-xdg)))
+                   (choice (xdg-open-with--complete-candidates
+                            prompt candidates last-label)))
         (pcase (plist-get choice :kind)
           ('favorite
            (xdg-open-with--launch-favorite (plist-get choice :spec) group-files))
@@ -701,7 +835,8 @@ file, Embark targets, or prompts (also forced with \\[universal-argument])."
             (xdg-open-with--choose-desktop-app mime desktop-entries)
             group-files))
           ('custom
-           (xdg-open-with--launch-custom group-files)))))))
+           (xdg-open-with--launch-custom group-files)))
+        (xdg-open-with--record-choice mime choice)))))
 
 ;;;###autoload
 (defun xdg-open-with-parent-directory (&optional files)

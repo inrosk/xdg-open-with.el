@@ -15,3 +15,8 @@
   =%U=, =%i=, =%c=, =%k=, =%%=), RFC 8089 =file://= URI percent-encoding,
   =Path=, =Terminal=true=, =Hidden=/=NoDisplay=/=TryExec= filtering, and
   duplicate-name disambiguation.
+- Follow freedesktop =mime/subclasses= inheritance so subtypes such as
+  =text/org= and =application/json= inherit =text/plain= handlers, and
+  clearly indicate =(no XDG apps)= when no handlers are registered.
+- Remember the last chosen app per MIME type (=xdg-open-with-remember-last=
+  and =savehist=-compatible =xdg-open-with-history=).

@@ -277,5 +277,128 @@
                 (should (equal spawned `(("imv" "-r" ,file "--end"))))))))
       (delete-directory dir t))))
 
+;;; MIME subclass inheritance, no-XDG clarity, and history memory
+
+(ert-deftest xdg-open-with-mime-subclass-inheritance ()
+  (let ((dir (file-name-as-directory (make-temp-file "xdg-open-with-" t))))
+    (unwind-protect
+        (let* ((mime-dir (expand-file-name "mime" dir))
+               (apps-dir (expand-file-name "applications" dir))
+               (editor nil)
+               (xdg-open-with--subclasses-cache nil)
+               (xdg-open-with-follow-mime-subclasses t))
+          (make-directory mime-dir t)
+          (make-directory apps-dir t)
+          (with-temp-file (expand-file-name "subclasses" mime-dir)
+            (insert "text/org text/plain\n"
+                    "application/json text/javascript\n"
+                    "text/javascript text/plain\n"))
+          (setq editor (xdg-open-with-test--write-desktop
+                        apps-dir "editor.desktop"
+                        '("Name=Editor" "Comment=Text Editor" "Exec=editor %F")))
+          (cl-letf (((symbol-function 'xdg-data-home) (lambda () dir))
+                    ((symbol-function 'xdg-data-dirs) (lambda () nil))
+                    ((symbol-function 'xdg-mime-apps)
+                     (lambda (m) (when (equal m "text/plain") (list editor))))
+                    ((symbol-function 'xdg-open-with--run-stdout)
+                     (lambda (_prog &rest args)
+                       (when (equal args '("query" "default" "text/plain"))
+                         "editor.desktop"))))
+            ;; Ancestry walks multi-hop subclasses.
+            (should (equal (xdg-open-with--mime-ancestry "text/org")
+                           '("text/org" "text/plain")))
+            (should (equal (xdg-open-with--mime-ancestry "application/json")
+                           '("application/json" "text/javascript" "text/plain")))
+            ;; Implicit text/* -> text/plain even when not listed in subclasses.
+            (should (equal (xdg-open-with--mime-ancestry "text/x-custom")
+                           '("text/x-custom" "text/plain")))
+            ;; text/org inherits Editor and default handler from text/plain.
+            (let* ((entries (xdg-open-with--desktop-apps-for-mime "text/org"))
+                   (default (xdg-open-with--default-desktop-entry "text/org" entries)))
+              (should (= (length entries) 1))
+              (should (equal (plist-get (car entries) :name) "Editor"))
+              (should (equal (plist-get default :name) "Editor")))))
+      (delete-directory dir t))))
+
+(ert-deftest xdg-open-with-no-xdg-apps-feedback ()
+  (let ((dir (file-name-as-directory (make-temp-file "xdg-open-with-" t)))
+        (xdg-open-with-favorites nil)
+        (xdg-open-with-history nil)
+        (xdg-open-with-follow-mime-subclasses nil)
+        (xdg-open-with-mime-detector (lambda (_) "application/x-unknown-bin"))
+        seen-prompt seen-labels)
+    (unwind-protect
+        (let ((file (expand-file-name "blob.bin" dir)))
+          (with-temp-file file (insert "bin"))
+          (cl-letf (((symbol-function 'xdg-mime-apps) (lambda (_) nil))
+                    ((symbol-function 'xdg-open-with--run-stdout) (lambda (&rest _) nil))
+                    ((symbol-function 'executable-find) (lambda (_) "/usr/bin/xdg-open"))
+                    ((symbol-function 'xdg-open-with--spawn) #'ignore)
+                    ((symbol-function 'completing-read)
+                     (lambda (prompt coll &rest _)
+                       (setq seen-prompt prompt
+                             seen-labels (all-completions "" coll))
+                       "Default (xdg-open fallback)")))
+            (xdg-open-with file)
+            (should (string-search "(no XDG apps)" seen-prompt))
+            (should (member "Default (xdg-open fallback)" seen-labels))))
+      (delete-directory dir t))))
+
+(ert-deftest xdg-open-with-remembers-last-choice ()
+  (let ((dir (file-name-as-directory (make-temp-file "xdg-open-with-" t)))
+        (xdg-open-with-favorites
+         '(("^image/"
+            (:label "gimp" :command "gimp" :can-multi t)
+            (:label "feh-fit" :command "feh-fit"))
+           ("application/pdf"
+            (:label "zathura" :command "zathura"))))
+        (xdg-open-with-remember-last t)
+        (xdg-open-with-history nil)
+        (xdg-open-with-follow-mime-subclasses nil)
+        seen-labels seen-default)
+    (unwind-protect
+        (let ((jpg (expand-file-name "a.jpg" dir))
+              (png (expand-file-name "b.png" dir))
+              (pdf (expand-file-name "c.pdf" dir)))
+          (dolist (f (list jpg png pdf))
+            (with-temp-file f (insert "x")))
+          (let ((xdg-open-with-mime-detector
+                 (lambda (p)
+                   (pcase (file-name-extension p)
+                     ("jpg" "image/jpeg")
+                     ("png" "image/png")
+                     ("pdf" "application/pdf")))))
+            (cl-letf (((symbol-function 'xdg-mime-apps) (lambda (_) nil))
+                      ((symbol-function 'xdg-open-with--run-stdout) (lambda (&rest _) nil))
+                      ((symbol-function 'xdg-open-with--spawn) #'ignore))
+              ;; First call on jpg: user picks feh-fit (second favorite).
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (_p coll _pred _rm _init _hist def)
+                           (setq seen-labels (all-completions "" coll)
+                                 seen-default def)
+                           "feh-fit")))
+                (xdg-open-with jpg)
+                (should (equal (car seen-labels) "gimp"))
+                (should-not seen-default))
+              ;; Next call on png (same image/ family): feh-fit is promoted first + default.
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (_p coll _pred _rm _init _hist def)
+                           (setq seen-labels (all-completions "" coll)
+                                 seen-default def)
+                           (or def (car seen-labels)))))
+                (xdg-open-with png)
+                (should (equal (car seen-labels) "feh-fit"))
+                (should (equal seen-default "feh-fit")))
+              ;; Unrelated MIME type (pdf) is unaffected by image/ history.
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (_p coll _pred _rm _init _hist def)
+                           (setq seen-labels (all-completions "" coll)
+                                 seen-default def)
+                           "zathura")))
+                (xdg-open-with pdf)
+                (should (equal (car seen-labels) "zathura"))
+                (should-not seen-default)))))
+      (delete-directory dir t))))
+
 (provide 'xdg-open-with-test)
 ;;; xdg-open-with-test.el ends here

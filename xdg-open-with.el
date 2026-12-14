@@ -70,12 +70,14 @@ Each element of SPECS is a plist supporting these keys:
 (defcustom xdg-open-with-mime-detector 'auto
   "Method used by `xdg-open-with-mime-type' to detect file MIME types.
 Directories always resolve directly to \"inode/directory\".
-- `auto': prefer `xdg-mime', falling back to `file', then `mailcap'.
-- `xdg-mime': run `xdg-mime query filetype'.
-- `file': run `file --mime-type -bL'.
+- `auto': fast lookup via XDG `mime/globs2' (cached in memory), falling
+  back to `file(1)', `gio', `xdg-mime', then `mailcap' when an extension
+  is absent or ambiguous.
+- `xdg-mime': always run `xdg-mime query filetype'.
+- `file': always run `file --mime-type -bL'.
 - A function called with one argument (an expanded file path) returning
   a MIME type string."
-  :type '(choice (const :tag "Automatic (xdg-mime, file, mailcap)" auto)
+  :type '(choice (const :tag "Automatic (globs2, file, gio, xdg-mime)" auto)
                  (const :tag "xdg-mime" xdg-mime)
                  (const :tag "file(1)" file)
                  (function :tag "Custom detector")))
@@ -127,6 +129,12 @@ across Emacs sessions.")
 (defvar xdg-open-with--subclasses-cache nil
   "Cached hash table mapping MIME types to parent MIME types from XDG.")
 
+(defvar xdg-open-with--globs-cache nil
+  "Cached hash table mapping lowercase `*.ext' suffixes to (WEIGHT . MIMES).")
+
+(defvar xdg-open-with--desktop-cache (make-hash-table :test #'equal)
+  "Cache mapping `.desktop' file paths to (MTIME . ENTRY-PLIST).")
+
 (defconst xdg-open-with--uri-allowed-chars
   (let ((table (copy-sequence url-path-allowed-chars)))
     (aset table ?% nil)
@@ -143,6 +151,87 @@ across Emacs sessions.")
         (let ((out (string-trim (buffer-string))))
           (unless (string-empty-p out) out))))))
 
+(defun xdg-open-with--load-globs ()
+  "Load and cache XDG `mime/globs2' suffix rules into a hash table.
+Maps lowercase suffix (without leading \"*.\") to (MAX-WEIGHT . MIMES)."
+  (or xdg-open-with--globs-cache
+      (let ((table (make-hash-table :test #'equal)))
+        (dolist (dir (cons (xdg-data-home) (xdg-data-dirs)))
+          (let ((file (expand-file-name "mime/globs2" dir)))
+            (when (file-readable-p file)
+              (with-temp-buffer
+                (insert-file-contents file)
+                (goto-char (point-min))
+                (while (not (eobp))
+                  (unless (eq (char-after) ?#)
+                    (let* ((line (buffer-substring-no-properties
+                                  (line-beginning-position)
+                                  (line-end-position)))
+                           (parts (split-string line ":")))
+                      (when (>= (length parts) 3)
+                        (let ((weight (string-to-number (nth 0 parts)))
+                              (mime (nth 1 parts))
+                              (pattern (nth 2 parts)))
+                          ;; Index simple *.ext and compound *.a.b globs.
+                          (when (and (> weight 0)
+                                     (string-prefix-p "*." pattern)
+                                     (not (string-match-p "[*?\\[]" pattern 2)))
+                            (let* ((suffix (downcase (substring pattern 2)))
+                                   (cur (gethash suffix table)))
+                              (cond
+                               ((or (null cur) (> weight (car cur)))
+                                (puthash suffix (cons weight (list mime)) table))
+                               ((= weight (car cur))
+                                (unless (member mime (cdr cur))
+                                  (setcdr cur (cons mime (cdr cur))))))))))))
+                  (forward-line 1))))))
+        (setq xdg-open-with--globs-cache table))))
+
+(defun xdg-open-with--glob-mime (path)
+  "Return unambiguous MIME type for PATH from XDG `mime/globs2', or nil."
+  (let* ((name (downcase (file-name-nondirectory path)))
+         (table (xdg-open-with--load-globs))
+         (dot1 (string-match "\\." name)))
+    (when (and dot1 (> dot1 0))
+      ;; Try compound suffix (e.g. "tar.gz") before final extension ("gz").
+      (let* ((tail (substring name (1+ dot1)))
+             (last-ext (file-name-extension name))
+             (candidates (if (and last-ext (not (string= tail last-ext)))
+                             (list tail last-ext)
+                           (list tail))))
+        (cl-loop for ext in candidates
+                 for entry = (gethash ext table)
+                 when entry
+                 return (when (= (length (cdr entry)) 1)
+                          (cadr entry)))))))
+
+(defun xdg-open-with--gio-mime (path)
+  "Return MIME type for PATH using `gio info', or nil."
+  (when-let* ((out (xdg-open-with--run-stdout
+                    "gio" "info" "-a" "standard::content-type" path)))
+    (when (string-match "standard::content-type:[ \t]+\\([^ \t\n]+\\)" out)
+      (match-string 1 out))))
+
+(defun xdg-open-with--file-mime-batch (paths)
+  "Return alist of (PATH . MIME) for PATHS using one `file' invocation."
+  (when (and paths (executable-find "file"))
+    (with-temp-buffer
+      (when (eql 0 (apply #'call-process "file" nil (current-buffer) nil
+                          "--mime-type" "-bL" "--" paths))
+        (let ((lines (split-string (string-trim-right (buffer-string) "\n")
+                                   "\n" nil)))
+          (when (= (length lines) (length paths))
+            (cl-mapcar (lambda (p m) (cons p (string-trim m))) paths lines)))))))
+
+(defun xdg-open-with--sniff-mime (path)
+  "Determine MIME type for PATH by inspecting file contents or extension."
+  (or (xdg-open-with--run-stdout "file" "--mime-type" "-bL" "--" path)
+      (xdg-open-with--gio-mime path)
+      (xdg-open-with--run-stdout "xdg-mime" "query" "filetype" path)
+      (when-let* ((ext (file-name-extension path)))
+        (mailcap-extension-to-mime ext))
+      "application/octet-stream"))
+
 ;;;###autoload
 (defun xdg-open-with-mime-type (file)
   "Return the MIME type string for local FILE or directory."
@@ -156,28 +245,52 @@ across Emacs sessions.")
       (or (xdg-open-with--run-stdout "xdg-mime" "query" "filetype" path)
           (user-error "Failed to query MIME type with xdg-mime for %s" path)))
      ((eq xdg-open-with-mime-detector 'file)
-      (or (xdg-open-with--run-stdout "file" "--mime-type" "-bL" path)
+      (or (xdg-open-with--run-stdout "file" "--mime-type" "-bL" "--" path)
           (user-error "Failed to query MIME type with file for %s" path)))
      (t
-      (or (xdg-open-with--run-stdout "xdg-mime" "query" "filetype" path)
-          (xdg-open-with--run-stdout "file" "--mime-type" "-bL" path)
-          (when-let* ((ext (file-name-extension path)))
-            (mailcap-extension-to-mime ext))
-          "application/octet-stream")))))
+      (or (xdg-open-with--glob-mime path)
+          (xdg-open-with--sniff-mime path))))))
 
 ;;;###autoload
 (defun xdg-open-with-group-files (files)
   "Group FILES into an alist of (MIME . FILE-LIST), preserving order."
-  (let (groups)
-    (dolist (file files)
-      (let* ((mime (xdg-open-with-mime-type file))
-             (cell (assoc mime groups)))
-        (if cell
-            (setcdr cell (cons file (cdr cell)))
-          (push (list mime file) groups))))
-    (mapcar (lambda (cell)
-              (cons (car cell) (nreverse (cdr cell))))
-            (nreverse groups))))
+  (let ((resolved (make-hash-table :test #'equal))
+        unresolved)
+    ;; Fast pass: directories, globs2, or explicit detectors.
+    (if (eq xdg-open-with-mime-detector 'auto)
+        (progn
+          (dolist (file files)
+            (let ((path (expand-file-name file)))
+              (cond
+               ((file-directory-p path)
+                (puthash file "inode/directory" resolved))
+               ((when-let* ((m (xdg-open-with--glob-mime path)))
+                  (puthash file m resolved)
+                  t))
+               (t (push (cons file path) unresolved)))))
+          ;; Batch-sniff all remaining unresolved files in a single `file' call.
+          (when unresolved
+            (setq unresolved (nreverse unresolved))
+            (let ((batch (xdg-open-with--file-mime-batch
+                          (mapcar #'cdr unresolved))))
+              (dolist (pair unresolved)
+                (let* ((file (car pair))
+                       (path (cdr pair))
+                       (mime (or (cdr (assoc path batch))
+                                 (xdg-open-with--sniff-mime path))))
+                  (puthash file mime resolved))))))
+      (dolist (file files)
+        (puthash file (xdg-open-with-mime-type file) resolved)))
+    (let (groups)
+      (dolist (file files)
+        (let* ((mime (gethash file resolved))
+               (cell (assoc mime groups)))
+          (if cell
+              (setcdr cell (cons file (cdr cell)))
+            (push (list mime file) groups))))
+      (mapcar (lambda (cell)
+                (cons (car cell) (nreverse (cdr cell))))
+              (nreverse groups)))))
 
 ;;; Desktop entry discovery and Exec expansion
 
@@ -251,19 +364,28 @@ across Emacs sessions.")
                       (executable-find try-exec)))))))
 
 (defun xdg-open-with--read-desktop-entry (path)
-  "Read `.desktop' file at PATH into a plist, or nil on read failure."
+  "Read `.desktop' file at PATH into a plist (cached by mtime), or nil."
   (when (and path (file-readable-p path))
-    (when-let* ((table (ignore-errors (xdg-desktop-read-file path))))
-      (list :path path
-            :id (file-name-sans-extension (file-name-nondirectory path))
-            :name (gethash "Name" table)
-            :comment (or (gethash "Comment" table)
-                         (gethash "GenericName" table))
-            :exec (gethash "Exec" table)
-            :icon (gethash "Icon" table)
-            :working-dir (gethash "Path" table)
-            :terminal (xdg-open-with--desktop-truthy-p table "Terminal")
-            :table table))))
+    (let* ((attrs (file-attributes path))
+           (mtime (and attrs (file-attribute-modification-time attrs)))
+           (cached (gethash path xdg-open-with--desktop-cache)))
+      (if (and cached (equal (car cached) mtime))
+          (cdr cached)
+        (when-let* ((table (ignore-errors (xdg-desktop-read-file path))))
+          (let ((entry (list :path path
+                             :id (file-name-sans-extension
+                                  (file-name-nondirectory path))
+                             :name (gethash "Name" table)
+                             :comment (or (gethash "Comment" table)
+                                          (gethash "GenericName" table))
+                             :exec (gethash "Exec" table)
+                             :icon (gethash "Icon" table)
+                             :working-dir (gethash "Path" table)
+                             :terminal (xdg-open-with--desktop-truthy-p
+                                        table "Terminal")
+                             :table table)))
+            (puthash path (cons mtime entry) xdg-open-with--desktop-cache)
+            entry))))))
 
 (defun xdg-open-with--desktop-apps-for-mime (mime)
   "Return visible desktop entry plists registered for MIME or its parents."
@@ -280,30 +402,16 @@ across Emacs sessions.")
     (nreverse entries)))
 
 (defun xdg-open-with--default-desktop-entry (mime &optional desktop-entries)
-  "Return the default desktop entry plist for MIME (or its parents), or nil.
-DESKTOP-ENTRIES, when supplied, is searched before re-querying XDG."
-  (let* ((ancestry (xdg-open-with--mime-ancestry mime))
-         (matched
-          (cl-loop for m in ancestry
-                   for default-id = (xdg-open-with--run-stdout
-                                     "xdg-mime" "query" "default" m)
-                   when default-id
-                   for path = (seq-find
-                               (lambda (p)
-                                 (string= default-id
-                                          (file-name-nondirectory p)))
-                               (xdg-mime-apps m))
-                   when path
-                   return (or (seq-find
-                               (lambda (e) (equal (plist-get e :path) path))
-                               desktop-entries)
-                              (xdg-open-with--read-desktop-entry path)))))
-    (or matched
-        (car desktop-entries)
-        (cl-loop for m in ancestry
-                 for first = (car (xdg-mime-apps m))
-                 when first
-                 return (xdg-open-with--read-desktop-entry first)))))
+  "Return the highest-priority desktop entry for MIME (or its parents), or nil.
+`xdg-mime-apps' already returns handlers ordered by XDG priority (with
+`mimeapps.list' defaults first).  DESKTOP-ENTRIES is used as fallback."
+  (or (cl-loop for m in (xdg-open-with--mime-ancestry mime)
+               for first = (car (xdg-mime-apps m))
+               when first
+               for entry = (xdg-open-with--read-desktop-entry first)
+               when entry
+               return entry)
+      (car desktop-entries)))
 
 (defun xdg-open-with--file-to-uri (file)
   "Convert expanded local FILE path to an RFC 8089 `file://' URI."

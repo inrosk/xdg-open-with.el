@@ -400,5 +400,34 @@
                 (should-not seen-default)))))
       (delete-directory dir t))))
 
+(ert-deftest xdg-open-with-globs2-detection-and-ties ()
+  (let ((dir (file-name-as-directory (make-temp-file "xdg-open-with-" t))))
+    (unwind-protect
+        (let ((mime-dir (expand-file-name "mime" dir))
+              (xdg-open-with--globs-cache nil))
+          (make-directory mime-dir t)
+          (with-temp-file (expand-file-name "globs2" mime-dir)
+            (insert "# comment\n"
+                    "50:text/org:*.org\n"
+                    "50:image/png:*.png\n"
+                    "40:image/apng:*.png\n"
+                    "50:application/x-compressed-tar:*.tar.gz\n"
+                    "50:application/gzip:*.gz\n"
+                    "50:video/mp2t:*.ts\n"
+                    "50:text/vnd.trolltech.linguist:*.ts\n"))
+          (cl-letf (((symbol-function 'xdg-data-home) (lambda () dir))
+                    ((symbol-function 'xdg-data-dirs) (lambda () nil)))
+            ;; Highest weight strictly wins (50 > 40).
+            (should (equal (xdg-open-with--glob-mime "/tmp/pic.PNG") "image/png"))
+            (should (equal (xdg-open-with--glob-mime "/tmp/notes.org") "text/org"))
+            ;; Compound extension beats simple extension.
+            (should (equal (xdg-open-with--glob-mime "/tmp/pkg.tar.gz")
+                           "application/x-compressed-tar"))
+            ;; Weight tie (50 vs 50) returns nil so content sniffing runs.
+            (should-not (xdg-open-with--glob-mime "/tmp/app.ts"))
+            ;; Extensionless file returns nil.
+            (should-not (xdg-open-with--glob-mime "/tmp/Makefile"))))
+      (delete-directory dir t))))
+
 (provide 'xdg-open-with-test)
 ;;; xdg-open-with-test.el ends here

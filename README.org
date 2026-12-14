@@ -111,7 +111,7 @@ associations.
 |---------------------------------------+------------+-----------------------------------------------------------------|
 | =xdg-open-with-favorites=             | =nil=      | Alist of =(MIME-PATTERN . APP-SPECS)= for custom launchers.     |
 | =xdg-open-with-menu-style=            | ='unified= | ='unified= (single grouped menu) or ='two-step=.                |
-| =xdg-open-with-mime-detector=         | ='auto=    | ='auto= (=xdg-mime=, =file=, =mailcap=), ='xdg-mime=, ='file=, or fn. |
+| =xdg-open-with-mime-detector=         | ='auto=    | ='auto= (=mime/globs2=, batched =file=, =gio=, =xdg-mime=), ='xdg-mime=, ='file=, or fn. |
 | =xdg-open-with-terminal-command=      | =nil=      | Command prefix for =Terminal=true= apps (auto-detected if nil). |
 | =xdg-open-with-confirm-threshold=     | =3=        | Confirm before launching this many separate app instances.      |
 | =xdg-open-with-allow-custom-command=  | =t=        | Include a "Custom command..." entry (supports =%f= / =%F=).     |
